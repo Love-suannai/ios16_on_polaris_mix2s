@@ -1,0 +1,15 @@
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -327,9 +327,11 @@
+ ARM64_PLKSEG_ADDR  =0xfffffff004004000
+ ARM64_LINK_ADDR    =0xfffffff007004000
+ 
+ # Use ARM_LARGE_MEMORY config for all MacOSX targets.
+-ifneq ($(filter $(PLATFORM),MacOSX),)
++# Polaris: the loader only accepts a kernel linked at the 0xfffffff0 base,
++# so the MacOSX large-memory layout must never be selected here.
++ifneq ($(filter $(PLATFORM),__polaris_ios_layout__),)
+ LARGE_MEMORY_DEFINE=-DARM_LARGE_MEMORY=1
+ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+ ARM64_LINK_ADDR    =0xfffffe0007004000
+ endif
