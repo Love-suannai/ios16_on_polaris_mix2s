@@ -1,0 +1,198 @@
+diff --git a/bsd/dev/polaris_touch_i2c.c b/bsd/dev/polaris_touch_i2c.c
+--- a/bsd/dev/polaris_touch_i2c.c
++++ b/bsd/dev/polaris_touch_i2c.c
+@@ -335,6 +335,181 @@
+ 	}
+ }
+ 
++/* ---- FocalTech FT5x46 (replacement panel): plain 8-bit register I2C ----
++ * The FT parts answer at 0x38 on the same GPIO33/34 bit-banged bus with a
++ * register interface, not RMI4: write the register, STOP, START, read.
++ * Nothing here drives a line high and every exit releases the bus. */
++#define FT_ADDR        0x38u
++#define FT_REG_CHIPID  0xa3u
++#define FT_REG_TD      0x02u
++#define FT_REG_POINT   0x03u
++#define FT_CHIPID      0x87u
++#define FT_POINT_BYTES 6u
++
++static bool
++ft_read(uint8_t reg, uint8_t *buf, unsigned len)
++{
++	bool ok = false;
++	pt_write_failure = 0;
++	pt_read_stage = 41;
++	if (!len || len > 32) {
++		return false;
++	}
++	if (!pt_start(false)) {
++		goto out;
++	}
++	if (!pt_write((uint8_t)(FT_ADDR << 1)) || !pt_write(reg)) {
++		goto out;
++	}
++	pt_stop();
++	pt_read_stage = 42;
++	if (!pt_start(false)) {
++		goto out;
++	}
++	if (!pt_write((uint8_t)((FT_ADDR << 1) | 1u))) {
++		goto out;
++	}
++	for (unsigned i = 0; i < len; ++i) {
++		pt_read_stage = 43 + i;
++		if (!pt_read_byte(&buf[i], i + 1 < len)) {
++			goto out;
++		}
++	}
++	ok = true;
++out:
++	pt_read_failure = pt_write_failure;
++	pt_stop();
++	(void)pt_idle();
++	return ok;
++}
++
++static bool
++ft_write(uint8_t reg, uint8_t val)
++{
++	bool ok = false;
++	pt_write_failure = 0;
++	pt_read_stage = 51;
++	if (!pt_start(false)) {
++		goto out;
++	}
++	if (!pt_write((uint8_t)(FT_ADDR << 1)) || !pt_write(reg) || !pt_write(val)) {
++		goto out;
++	}
++	ok = true;
++out:
++	pt_read_failure = pt_write_failure;
++	pt_stop();
++	(void)pt_idle();
++	return ok;
++}
++
++/* Active-low reset on GPIO99: latched low, 10 ms, released to the pad's
++ * pull-up so the chip's own firmware boots.  The pad is never driven high. */
++static void
++ft_reset(void)
++{
++	if (!pt_reset_gpio) {
++		return;
++	}
++	pt_reset_wr(IO_REG, pt_reset_rd(IO_REG) & ~2u);
++	pt_reset_wr(0, (pt_reset_rd(0) & ~CFG_MASK) | OUT_LOW);
++	pt_wait(10);
++	pt_reset_wr(0, (pt_reset_rd(0) & ~CFG_MASK) | IN_PULL_UP);
++	pt_wait(300);
++	printf("POLARIS FT: reset gpio99 cfg=0x%x io=0x%x\n",
++	    pt_reset_rd(0), pt_reset_rd(IO_REG));
++}
++
++static bool
++ft_probe(void)
++{
++	uint8_t id = 0, fw = 0, ver = 0;
++	ft_reset();
++	for (unsigned attempt = 0; attempt < 3; ++attempt) {
++		if (ft_read(FT_REG_CHIPID, &id, 1) && id == FT_CHIPID) {
++			break;
++		}
++		pt_wait(150);
++	}
++	if (id != FT_CHIPID) {
++		printf("POLARIS FT: no chip id at 0x%02x (last 0x%02x stage=%u reason=%u)\n",
++		    (unsigned)FT_ADDR, id, pt_read_stage, pt_read_failure);
++		return false;
++	}
++	(void)ft_read(0xa6, &fw, 1);
++	(void)ft_read(0xa8, &ver, 1);
++	printf("POLARIS FT: chip id 0x%02x firmware 0x%02x version 0x%02x\n", id, fw, ver);
++	return true;
++}
++
++static void
++ft_loop(void)
++{
++	uint8_t raw[MAX_FINGERS * FT_POINT_BYTES] = {0};
++	unsigned failures = 0;
++	bool logged = false;
++	printf("POLARIS FT: polling, panel 1080x2160\n");
++	for (;;) {
++		uint8_t td = 0;
++		unsigned points = 0;
++		bool ok = ft_read(FT_REG_TD, &td, 1);
++		if (ok) {
++			points = td & 0x0fu;
++			if (points > MAX_FINGERS) {
++				points = MAX_FINGERS;
++			}
++			if (points && !ft_read(FT_REG_POINT, raw, points * FT_POINT_BYTES)) {
++				ok = false;
++			}
++		}
++		if (!ok) {
++			if (!logged) {
++				printf("POLARIS FT: read failed stage=%u reason=%u\n",
++				    pt_read_stage, pt_read_failure);
++				logged = true;
++			}
++			if (++failures >= 16) {
++				printf("POLARIS FT: chip stopped answering\n");
++				break;
++			}
++			pt_wait(20);
++			continue;
++		}
++		failures = 0;
++		for (unsigned slot = 0; slot < MAX_FINGERS; ++slot) {
++			bool present = false;
++			int x = 0, y = 0;
++			if (slot < points) {
++				const uint8_t *p = raw + slot * FT_POINT_BYTES;
++				if ((p[0] & 0xc0u) == 0x80u) {
++					x = (int)(((unsigned)(p[0] & 0x0fu) << 8) | p[1]);
++					y = (int)(((unsigned)(p[2] & 0x0fu) << 8) | p[3]);
++					present = x < 1080 && y < 2160;
++				}
++			}
++			if (!present) {
++				if (pt_down[slot]) {
++					sweet_hid_touch((int)slot, 0, pt_x[slot], pt_y[slot]);
++					pt_down[slot] = false;
++				}
++				continue;
++			}
++			if (!pt_down[slot]) {
++				sweet_hid_touch((int)slot, 1, x, y);
++				pt_down[slot] = true;
++				pt_x[slot] = x;
++				pt_y[slot] = y;
++			} else if (x != pt_x[slot] || y != pt_y[slot]) {
++				sweet_hid_touch((int)slot, 1, x, y);
++				pt_x[slot] = x;
++				pt_y[slot] = y;
++			}
++		}
++		pt_wait(8);
++	}
++	pt_release();
++}
++
+ static bool
+ pt_frame(const uint8_t *b, int *x, int *y, bool *present)
+ {
+@@ -388,6 +563,12 @@
+ 			goto restore;
+ 		}
+ 	}
++	/* A FocalTech replacement panel answers on 0x38 and never speaks RMI4:
++	 * try it first so the original Synaptics path stays exactly as it was. */
++	if (ft_probe()) {
++		ft_loop();
++		goto restore;
++	}
+ 	/* Require a verified released bus after configuring GPIO33/34 open drain. */
+ 	if (!pt_idle()) {
+ 		printf("POLARIS I2C: bus stuck; no RMI4 transactions\n");
